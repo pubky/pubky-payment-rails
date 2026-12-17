@@ -365,9 +365,11 @@ starts.
    artifact (field `.digest`) and the 40-character source SHA from the image's
    `org.opencontainers.image.revision` label. Record the digest connected now
    as the rollback digest.
-2. Run `scripts/rehearse-paykit-rail-migrations.sh` (the migration gate
-   below). Go on only when it exits 0 with `GATE: PROCEED`. Any other exit,
-   including an interrupted run, is a hard stop that leaves the running
+2. Run the pre-stop migration gate (below) before stopping the running service.
+   When the candidate changes the migration set, the gate rehearses the upgrade
+   against a schema-only clone of the rail database; fresh installs and
+   unchanged migration sets proceed without a clone. Go on only when the gate
+   passes. Any failure or interruption is a hard stop that leaves the running
    process up.
 3. Stop the running Paykit deployment. Wait until `GET /health/live` stops
    answering 200 on three consecutive probes.
@@ -426,72 +428,40 @@ Startup applies every pending migration first and only then verifies the
 exact migration set, the adopted deployment invariants, the master key, and
 the persisted Creator and payment records. A candidate that adds a migration
 can therefore advance the ledger and still fail to start, and after that the
-rollback digest no longer starts either. Run this gate in step 2, before the
-running process is stopped.
+rollback digest no longer starts either. Always run the migration gate in step
+2, before the running process is stopped, using your deployment host's database
+tunnel or read-only backup tooling; the gate performs a read-only schema-clone
+rehearsal whenever the migration set changes (and skips the clone on fresh
+installs and unchanged migration sets).
 
-Run it with the new image digest, its source SHA, a local paykit-server clone,
-and a copy of the rail's TOML file:
-
-```bash
-# Optional role and client settings, exported before the command:
-# export PAYKIT_MIGRATOR_ROLE=<migrator-role>
-# export PAYKIT_RUNTIME_ROLE=<runtime-role>
-# export PAYKIT_PG_CLIENT_BIN=<postgresql-client-directory>
-PAYKIT_CANDIDATE_DIGEST=sha256:<new-digest> \
-PAYKIT_SOURCE_SHA=<source-sha> \
-PAYKIT_SERVER_REPO=<path-to-paykit-server-clone> \
-PAYKIT_RAIL_CONFIG=<copy-of-rail-TOML> \
-RAILWAY_PROJECT_ID=<project-id> \
-RAILWAY_ENVIRONMENT=<environment-id> \
-RAILWAY_DATABASE_SERVICE=paykit-postgres \
-scripts/rehearse-paykit-rail-migrations.sh
-```
-
-`PAYKIT_MIGRATOR_ROLE` and `PAYKIT_RUNTIME_ROLE` optionally name the roles in
-the rail's two database URLs. The runtime role defaults to the migrator role,
-which defaults to `postgres`. `PAYKIT_PG_CLIENT_BIN` optionally names the
-PostgreSQL client directory. The clone image, candidate platform, start
-timeout, observation window, and evidence directory also have optional
-`PAYKIT_REHEARSAL_*` inputs documented in the script header.
-
-The script needs Docker with a reachable daemon, Git, Python 3.11 or newer,
-OpenSSL, `pgrep`, the Railway CLI, and `psql`, `pg_dump`, `pg_dumpall`, and
-`pg_restore`. The dump client and clone must have the source database's
-PostgreSQL major version.
-
-The live ledger determines the outcome:
+First, confirm that the candidate image's `org.opencontainers.image.revision`
+label matches the expected `paykit-server` commit, validate the unmodified rail
+TOML offline with `--check-config` before applying any local rehearsal
+overrides, and compare the live `public._sqlx_migrations` ledger against
+`paykit-server/migrations/` at that commit:
 
 | Live ledger | Outcome |
 |---|---|
-| Table absent and the database holds no relations | `GATE: PROCEED (fresh install, no rehearsal needed)` |
+| Table absent and the database holds no relations | Proceed (fresh install, no rehearsal needed). |
 | Table absent but the database holds other relations | Stop. It is not a fresh install, so the target is wrong or the ledger was lost. |
 | A `_sqlx_migrations` table exists outside the `public` schema | Stop. The ledger is not where the service reads it. |
 | Any row has `success = f` | Stop. No image starts on this ledger. |
 | A version is absent from the candidate | Stop. The candidate is older than the database. |
 | An applied checksum differs from the candidate file | Stop. The applied migration changed. |
-| Versions and checksums equal the candidate | `GATE: PROCEED (migration set unchanged, no rehearsal needed)` |
-| The candidate adds versions, including to an empty ledger | Rehearse. The script lists the new migration file names. |
+| Versions and checksums equal the candidate | Proceed (migration set unchanged, no rehearsal needed). |
+| The candidate adds versions, including to an empty ledger | Rehearse. Inspect every new migration file first. |
 
-When a rehearsal is needed, the script makes a schema-only dump plus the
-migration ledger and the rows of `deployment_metadata` and `stack_identity`,
-each copied when its own table exists (migration 0001 creates the first and
-migration 0011 the second, so a ledger that stops at 0001 still copies
-`deployment_metadata`). It restores them into
-a disposable PostgreSQL container on an internal Docker network with no other
-reachable host. The candidate runs with the rail's TOML, with only the
-listener, Electrum endpoint, auth relay, and drain timeout overridden, and a
-throwaway master key. A config-only preflight runs on `PAYKIT_RAIL_CONFIG`
-before overrides are applied and without network access. It copies the file
-into the mode-0700 scratch directory with `cp -L`, sets mode 0644, and only
-then copies it into the config-check container so a host mode 0600 file or a
-symlink to one does not fail inside the image. The disposable
-clone container is removed with its anonymous data volume when the gate
-exits. The script never writes to `paykit-postgres`, never uses the rail's
-master key, and never copies Creator or payment rows: it stops when either
-dump cannot be listed, when the schema dump lists any data, or when the data
-dump lists a table outside those three. It clears inherited
-`PG*` environment variables, so its own credential file and explicit
-connection flags are the only source of connection settings.
+When a rehearsal is needed, dump only roles (without passwords), schema, and
+the rows of `public._sqlx_migrations`, `public.deployment_metadata`, and
+`public.stack_identity` (each copied when its table exists; migration 0001
+creates `public.deployment_metadata` and migration 0011 creates
+`public.stack_identity`). Never write to
+`paykit-postgres`, never use the rail's live master key, and never copy Creator
+or payment rows. Restore the dump into a disposable PostgreSQL container
+matching the source major version on an internal Docker network with no other
+reachable host. Run the candidate with the rail's TOML (overriding only the
+listener, Electrum endpoint, auth relay, and drain timeout to local values) and
+a throwaway master key, and remove the clone container and its volume on exit.
 
 A rehearsal passes only when all of these hold:
 
@@ -509,17 +479,16 @@ A rehearsal passes only when all of these hold:
 
 The rehearsal does not prove data-dependent migration behavior, a correct
 live master key, or the record integrity scans against live rows. Those checks
-run at real startup after step 3. Read every new migration file the script
-lists before the stop. Once a new migration has applied, recovery is
-forward-only as step 5 says. It also does not test role grants beyond those
-startup exercises. When both URLs use `postgres`, it does not test restricted
-privileges. It does not test network-dependent readiness, an exact clone minor
-version or extension match, or the rail values of the four overridden TOML
-keys. The post-checks cover network readiness. A missing clone extension fails
-the restore and stops the gate. The candidate compares the rail's TOML with
-the copied `deployment_metadata` row at startup, so a mismatching network,
-receiver path, or Lock Server key fails the rehearsal. All other rail TOML
-values are covered by the config preflight and candidate startup.
+run at real startup after step 3. Read every new migration file before the
+stop. Once a new migration has applied, recovery is forward-only as step 5
+says. It also does not test role grants beyond those startup exercises,
+network-dependent readiness, an exact clone minor version or extension match,
+or the rail values of the four overridden TOML keys. The post-checks cover
+network readiness. A missing clone extension fails the restore and stops the
+gate. The candidate compares the rail's TOML with the copied
+`deployment_metadata` row at startup, so a mismatching network, receiver path,
+or Lock Server key fails the rehearsal. All other rail TOML values are covered
+by the config preflight and candidate startup.
 
 A failed or incomplete rehearsal is a hard stop that leaves the running
 process up. Fix the candidate and run the gate again.
