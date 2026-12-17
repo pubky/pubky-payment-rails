@@ -365,8 +365,10 @@ starts.
    artifact (field `.digest`) and the 40-character source SHA from the image's
    `org.opencontainers.image.revision` label. Record the digest connected now
    as the rollback digest.
-2. Run the pre-stop migration gate (below) against a schema-only clone of the
-   rail database before stopping the running service. Go on only when the gate
+2. Run the pre-stop migration gate (below) before stopping the running service.
+   When the candidate changes the migration set, the gate rehearses the upgrade
+   against a schema-only clone of the rail database; fresh installs and
+   unchanged migration sets proceed without a clone. Go on only when the gate
    passes. Any failure or interruption is a hard stop that leaves the running
    process up.
 3. Stop the running Paykit deployment. Wait until `GET /health/live` stops
@@ -426,15 +428,17 @@ Startup applies every pending migration first and only then verifies the
 exact migration set, the adopted deployment invariants, the master key, and
 the persisted Creator and payment records. A candidate that adds a migration
 can therefore advance the ledger and still fail to start, and after that the
-rollback digest no longer starts either. Run a read-only schema-clone
-rehearsal in step 2, before the running process is stopped, using your
-deployment host's database tunnel or read-only backup tooling.
+rollback digest no longer starts either. Always run the migration gate in step
+2, before the running process is stopped, using your deployment host's database
+tunnel or read-only backup tooling; the gate performs a read-only schema-clone
+rehearsal whenever the migration set changes (and skips the clone on fresh
+installs and unchanged migration sets).
 
-Before running a rehearsal, confirm that the candidate image's
-`org.opencontainers.image.revision` label matches the expected `paykit-server`
-commit, validate the rail TOML offline with `--check-config`, and compare the
-live `public._sqlx_migrations` ledger against `paykit-server/migrations/` at
-that commit:
+First, confirm that the candidate image's `org.opencontainers.image.revision`
+label matches the expected `paykit-server` commit, validate the unmodified rail
+TOML offline with `--check-config` before applying any local rehearsal
+overrides, and compare the live `public._sqlx_migrations` ledger against
+`paykit-server/migrations/` at that commit:
 
 | Live ledger | Outcome |
 |---|---|
@@ -450,7 +454,8 @@ that commit:
 When a rehearsal is needed, dump only roles (without passwords), schema, and
 the rows of `public._sqlx_migrations`, `public.deployment_metadata`, and
 `public.stack_identity` (each copied when its table exists; migration 0001
-creates the first and migration 0011 the second). Never write to
+creates `public.deployment_metadata` and migration 0011 creates
+`public.stack_identity`). Never write to
 `paykit-postgres`, never use the rail's live master key, and never copy Creator
 or payment rows. Restore the dump into a disposable PostgreSQL container
 matching the source major version on an internal Docker network with no other
